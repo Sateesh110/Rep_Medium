@@ -1,0 +1,26 @@
+config_group,config_key,config_value,optional_values,data_type,ordinal_position,description
+Prerequisites,SOURCE_DATABASE,IMX01_DEV,any name; a name that is not a plain identifier is quoted automatically,VARCHAR,,REQUIRED. Database holding the Openflow CDC raw tables.
+Prerequisites,SOURCE_SCHEMA,00_ELT_OPF,any name; a name that is not a plain identifier is quoted automatically,VARCHAR,,REQUIRED. Schema holding the Openflow CDC raw tables. Written as given; it is double-quoted in the SQL because it starts with a digit.
+Prerequisites,TARGET_DATABASE,IMX01_DEV,any name; a name that is not a plain identifier is quoted automatically,VARCHAR,,REQUIRED. Database where the dynamic tables are created. May equal the source database; the schemas must differ.
+Prerequisites,TARGET_SCHEMA,01_BRONZE_RAW2,any name; a name that is not a plain identifier is quoted automatically,VARCHAR,,REQUIRED. Schema where the dynamic tables are created. Written as given; double-quoted in the SQL because it starts with a digit.
+Prerequisites,WAREHOUSE,WH_DEVELOPER_XS,any warehouse name,VARCHAR,,REQUIRED. Default refresh warehouse.
+Prerequisites,ROLE,SYSADMIN,"any role that is not ACCOUNTADMIN, SECURITYADMIN or ORGADMIN",VARCHAR,,"The role the framework runs as. SYSADMIN by default; an account-administrator role (ACCOUNTADMIN, SECURITYADMIN, ORGADMIN) is refused by configuration validation and by DEPLOY. Privileges are enforced by Snowflake RBAC."
+Prerequisites,CONNECTION,DEFAULT,a connection name from connections.toml; DEFAULT = the connector's default connection,VARCHAR,,Name of a connection (a name only: never a password or token). Reserved for command-line use; the stored procedure uses its own session.
+Constants,SOURCE_NAME,SOURCE,any text up to 50 characters,VARCHAR(50),1,"Value written to the SOURCE_NAME metadata column, normally the source system name."
+Constants,FILE_NAME,CDC,any text up to 100 characters,VARCHAR(100),2,"Value written to the FILE_NAME metadata column, normally the ingestion name."
+Refresh,TARGET_LAG,15 minutes,"any Snowflake lag, e.g. 1 minute, 1 hour, DOWNSTREAM",VARCHAR,,Freshness target of every dynamic table.
+Refresh,REFRESH_STRATEGY,NATIVE,CUSTOM_INCREMENTAL,VARCHAR,,NATIVE: a plain dynamic table (CREATE OR REPLACE DYNAMIC TABLE ... AS SELECT); Snowflake refreshes it incrementally and deleted rows (hard or logical at the source: the _SNOWFLAKE_DELETED flag) are kept and flagged. CUSTOM_INCREMENTAL is not implemented and stays blocked.
+Refresh,REFRESH_MODE,AUTO,"INCREMENTAL, FULL",VARCHAR,,Refresh mode of a NATIVE dynamic table. AUTO lets Snowflake choose; after creating the table check refresh_mode in SHOW DYNAMIC TABLES. Ignored by CUSTOM_INCREMENTAL.
+Refresh,INITIALIZE,ON_SCHEDULE,ON_CREATE,VARCHAR,,ON_SCHEDULE: first refresh at the next scheduled time. ON_CREATE: refresh immediately when the table is created.
+Naming,QUOTE_SOURCE_COLUMNS,TRUE,FALSE,BOOLEAN,,"TRUE: business columns of raw (TABLE) sources are quoted lower-case identifiers, as Openflow creates them. FALSE: unquoted upper-case."
+Audit,INSERTED_AT,_SNOWFLAKE_INSERTED_AT,any column name,VARCHAR,,Insert-time audit column of an Openflow raw table.
+Audit,DT_INSERTED_AT,SF_INSERT_TIMESTAMP,any column name,VARCHAR,,Insert-time column when a source is itself a framework dynamic table.
+CDC,UPDATED_AT,_SNOWFLAKE_UPDATED_AT,any column name,VARCHAR,,Event-ordering column of an Openflow raw table.
+CDC,DT_UPDATED_AT,SF_UPDATE_TIMESTAMP,any column name,VARCHAR,,Event-ordering column when a source is itself a framework dynamic table.
+CDC,DELETED_FLAG,_SNOWFLAKE_DELETED,any column name,VARCHAR,,"Delete flag of an Openflow raw table. Openflow delivers every delete, hard or logical at the source, as this flag = TRUE on a row it keeps; the framework acts on the flag only."
+CDC,DT_DELETED_FLAG,SNF_DELETED_FLAG,any column name,VARCHAR,,Soft-delete flag when a source is itself a framework dynamic table.
+CDC,PARENT_DELETE_POLICY,KEEP_LIVE_BLANK_ENRICHMENT,PROPAGATE_DELETE,VARCHAR,,"KEEP_LIVE_BLANK_ENRICHMENT: a deleted parent clears the enrichment, the child stays live. PROPAGATE_DELETE: affected children are marked deleted. Per-relationship override: delete_policy in CDC_Sources."
+CDC,MISSING_PARENT_POLICY,KEEP_CHILD,none; only KEEP_CHILD is supported,VARCHAR,,A missing parent is not a deleted parent: the child is kept and refreshed when the parent arrives.
+CDC,DEFAULT_JOIN_TYPE,LEFT,INNER,VARCHAR,,LEFT keeps a row whose parent is missing. INNER drops it (rarely wanted). Applies to every relationship.
+CDC,DEFAULT_DEDUPLICATION,LATEST_TIMESTAMP,none; only LATEST_TIMESTAMP is supported,VARCHAR,,The latest source event per logical key wins.
+CDC,RETAIN_DELETED_ROWS,TRUE,none; only TRUE is supported,BOOLEAN,,Deleted target rows are kept with SNF_DELETED_FLAG = TRUE.
