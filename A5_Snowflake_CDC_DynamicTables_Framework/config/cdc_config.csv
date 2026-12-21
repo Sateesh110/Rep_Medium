@@ -1,7 +1,7 @@
 config_group,config_key,config_value,optional_values,data_type,ordinal_position,description
-Prerequisites,SOURCE_DATABASE,IMX01_DEV,any name; a name that is not a plain identifier is quoted automatically,VARCHAR,,REQUIRED. Database holding the Openflow CDC raw tables.
+Prerequisites,SOURCE_DATABASE,IX01_DEV,any name; a name that is not a plain identifier is quoted automatically,VARCHAR,,REQUIRED. Database holding the Openflow CDC raw tables.
 Prerequisites,SOURCE_SCHEMA,00_ELT_OPF,any name; a name that is not a plain identifier is quoted automatically,VARCHAR,,REQUIRED. Schema holding the Openflow CDC raw tables. Written as given; it is double-quoted in the SQL because it starts with a digit.
-Prerequisites,TARGET_DATABASE,IMX01_DEV,any name; a name that is not a plain identifier is quoted automatically,VARCHAR,,REQUIRED. Database where the dynamic tables are created. May equal the source database; the schemas must differ.
+Prerequisites,TARGET_DATABASE,IX01_DEV,any name; a name that is not a plain identifier is quoted automatically,VARCHAR,,REQUIRED. Database where the dynamic tables are created. May equal the source database; the schemas must differ.
 Prerequisites,TARGET_SCHEMA,01_BRONZE_RAW2,any name; a name that is not a plain identifier is quoted automatically,VARCHAR,,REQUIRED. Schema where the dynamic tables are created. Written as given; double-quoted in the SQL because it starts with a digit.
 Prerequisites,WAREHOUSE,WH_DEVELOPER_XS,any warehouse name,VARCHAR,,REQUIRED. Default refresh warehouse.
 Prerequisites,ROLE,SYSADMIN,"any role that is not ACCOUNTADMIN, SECURITYADMIN or ORGADMIN",VARCHAR,,"The role the framework runs as. SYSADMIN by default; an account-administrator role (ACCOUNTADMIN, SECURITYADMIN, ORGADMIN) is refused by configuration validation and by DEPLOY. Privileges are enforced by Snowflake RBAC."
