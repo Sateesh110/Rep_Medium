@@ -1,0 +1,155 @@
+-- ====================================================================================================
+-- 02 - Openflow-style CDC raw tables
+-- One row per source key, lower-case quoted business columns, and the three Openflow audit columns.
+-- CHANGE_TRACKING = TRUE is required: the generated dynamic tables read these tables with CHANGES(INFORMATION => DEFAULT).
+-- CREATE TABLE (not OR REPLACE): the script fails instead of overwriting an existing table. Run 06_cleanup.sql first to re-run.
+-- Every table gets COMMENT = 'CDC_SAMPLE_KIT': scripts 03, 05 and 06 only act on tables that carry it.
+-- ====================================================================================================
+
+CREATE TABLE IX01_DEV."00_ELT_OPF".countries (
+    "country_id" NUMBER(38,0),
+    "country_name" VARCHAR(255),
+    "country_code" VARCHAR(10),
+    _SNOWFLAKE_INSERTED_AT TIMESTAMP_NTZ(9),
+    _SNOWFLAKE_UPDATED_AT TIMESTAMP_NTZ(9),
+    _SNOWFLAKE_DELETED BOOLEAN
+) CHANGE_TRACKING = TRUE COMMENT = 'CDC_SAMPLE_KIT';
+
+CREATE TABLE IX01_DEV."00_ELT_OPF".customers (
+    "customer_id" NUMBER(38,0),
+    "customer_name" VARCHAR(255),
+    "customer_code" VARCHAR(50),
+    "country_id" NUMBER(38,0),
+    _SNOWFLAKE_INSERTED_AT TIMESTAMP_NTZ(9),
+    _SNOWFLAKE_UPDATED_AT TIMESTAMP_NTZ(9),
+    _SNOWFLAKE_DELETED BOOLEAN
+) CHANGE_TRACKING = TRUE COMMENT = 'CDC_SAMPLE_KIT';
+
+CREATE TABLE IX01_DEV."00_ELT_OPF".regions (
+    "region_id" NUMBER(38,0),
+    "region_name" VARCHAR(255),
+    _SNOWFLAKE_INSERTED_AT TIMESTAMP_NTZ(9),
+    _SNOWFLAKE_UPDATED_AT TIMESTAMP_NTZ(9),
+    _SNOWFLAKE_DELETED BOOLEAN
+) CHANGE_TRACKING = TRUE COMMENT = 'CDC_SAMPLE_KIT';
+
+CREATE TABLE IX01_DEV."00_ELT_OPF".stores (
+    "store_id" NUMBER(38,0),
+    "store_name" VARCHAR(255),
+    "region_id" NUMBER(38,0),
+    _SNOWFLAKE_INSERTED_AT TIMESTAMP_NTZ(9),
+    _SNOWFLAKE_UPDATED_AT TIMESTAMP_NTZ(9),
+    _SNOWFLAKE_DELETED BOOLEAN
+) CHANGE_TRACKING = TRUE COMMENT = 'CDC_SAMPLE_KIT';
+
+CREATE TABLE IX01_DEV."00_ELT_OPF".employees (
+    "employee_id" NUMBER(38,0),
+    "employee_name" VARCHAR(255),
+    "manager_id" NUMBER(38,0),
+    "store_id" NUMBER(38,0),
+    _SNOWFLAKE_INSERTED_AT TIMESTAMP_NTZ(9),
+    _SNOWFLAKE_UPDATED_AT TIMESTAMP_NTZ(9),
+    _SNOWFLAKE_DELETED BOOLEAN
+) CHANGE_TRACKING = TRUE COMMENT = 'CDC_SAMPLE_KIT';
+
+CREATE TABLE IX01_DEV."00_ELT_OPF".orders (
+    "order_id" NUMBER(38,0),
+    "customer_id" NUMBER(38,0),
+    "store_id" NUMBER(38,0),
+    "employee_id" NUMBER(38,0),
+    "order_timestamp" TIMESTAMP_NTZ(9),
+    _SNOWFLAKE_INSERTED_AT TIMESTAMP_NTZ(9),
+    _SNOWFLAKE_UPDATED_AT TIMESTAMP_NTZ(9),
+    _SNOWFLAKE_DELETED BOOLEAN
+) CHANGE_TRACKING = TRUE COMMENT = 'CDC_SAMPLE_KIT';
+
+CREATE TABLE IX01_DEV."00_ELT_OPF".order_items (
+    "order_id" NUMBER(38,0),
+    "line_id" NUMBER(38,0),
+    "product_id" NUMBER(38,0),
+    "quantity" NUMBER(38,0),
+    "unit_price" NUMBER(38,2),
+    _SNOWFLAKE_INSERTED_AT TIMESTAMP_NTZ(9),
+    _SNOWFLAKE_UPDATED_AT TIMESTAMP_NTZ(9),
+    _SNOWFLAKE_DELETED BOOLEAN
+) CHANGE_TRACKING = TRUE COMMENT = 'CDC_SAMPLE_KIT';
+
+CREATE TABLE IX01_DEV."00_ELT_OPF".order_item_discounts (
+    "discount_id" NUMBER(38,0),
+    "order_id" NUMBER(38,0),
+    "line_id" NUMBER(38,0),
+    "discount_amount" NUMBER(38,2),
+    _SNOWFLAKE_INSERTED_AT TIMESTAMP_NTZ(9),
+    _SNOWFLAKE_UPDATED_AT TIMESTAMP_NTZ(9),
+    _SNOWFLAKE_DELETED BOOLEAN
+) CHANGE_TRACKING = TRUE COMMENT = 'CDC_SAMPLE_KIT';
+
+CREATE TABLE IX01_DEV."00_ELT_OPF".payments (
+    "payment_id" NUMBER(38,0),
+    "order_id" NUMBER(38,0),
+    "payment_amount" NUMBER(38,2),
+    _SNOWFLAKE_INSERTED_AT TIMESTAMP_NTZ(9),
+    _SNOWFLAKE_UPDATED_AT TIMESTAMP_NTZ(9),
+    _SNOWFLAKE_DELETED BOOLEAN
+) CHANGE_TRACKING = TRUE COMMENT = 'CDC_SAMPLE_KIT';
+
+CREATE TABLE IX01_DEV."00_ELT_OPF".shipments (
+    "shipment_id" NUMBER(38,0),
+    "order_id" NUMBER(38,0),
+    "shipment_date" DATE,
+    _SNOWFLAKE_INSERTED_AT TIMESTAMP_NTZ(9),
+    _SNOWFLAKE_UPDATED_AT TIMESTAMP_NTZ(9),
+    _SNOWFLAKE_DELETED BOOLEAN
+) CHANGE_TRACKING = TRUE COMMENT = 'CDC_SAMPLE_KIT';
+
+CREATE TABLE IX01_DEV."00_ELT_OPF".products (
+    "product_id" NUMBER(38,0),
+    "product_name" VARCHAR(255),
+    _SNOWFLAKE_INSERTED_AT TIMESTAMP_NTZ(9),
+    _SNOWFLAKE_UPDATED_AT TIMESTAMP_NTZ(9),
+    _SNOWFLAKE_DELETED BOOLEAN
+) CHANGE_TRACKING = TRUE COMMENT = 'CDC_SAMPLE_KIT';
+
+CREATE TABLE IX01_DEV."00_ELT_OPF".tags (
+    "tag_id" NUMBER(38,0),
+    "tag_name" VARCHAR(100),
+    _SNOWFLAKE_INSERTED_AT TIMESTAMP_NTZ(9),
+    _SNOWFLAKE_UPDATED_AT TIMESTAMP_NTZ(9),
+    _SNOWFLAKE_DELETED BOOLEAN
+) CHANGE_TRACKING = TRUE COMMENT = 'CDC_SAMPLE_KIT';
+
+CREATE TABLE IX01_DEV."00_ELT_OPF".product_tags (
+    "product_id" NUMBER(38,0),
+    "tag_id" NUMBER(38,0),
+    _SNOWFLAKE_INSERTED_AT TIMESTAMP_NTZ(9),
+    _SNOWFLAKE_UPDATED_AT TIMESTAMP_NTZ(9),
+    _SNOWFLAKE_DELETED BOOLEAN
+) CHANGE_TRACKING = TRUE COMMENT = 'CDC_SAMPLE_KIT';
+
+CREATE TABLE IX01_DEV."00_ELT_OPF".online_orders (
+    "order_id" NUMBER(38,0),
+    "customer_id" NUMBER(38,0),
+    "order_amount" NUMBER(38,2),
+    _SNOWFLAKE_INSERTED_AT TIMESTAMP_NTZ(9),
+    _SNOWFLAKE_UPDATED_AT TIMESTAMP_NTZ(9),
+    _SNOWFLAKE_DELETED BOOLEAN
+) CHANGE_TRACKING = TRUE COMMENT = 'CDC_SAMPLE_KIT';
+
+CREATE TABLE IX01_DEV."00_ELT_OPF".store_orders (
+    "order_id" NUMBER(38,0),
+    "store_id" NUMBER(38,0),
+    "customer_id" NUMBER(38,0),
+    "order_amount" NUMBER(38,2),
+    _SNOWFLAKE_INSERTED_AT TIMESTAMP_NTZ(9),
+    _SNOWFLAKE_UPDATED_AT TIMESTAMP_NTZ(9),
+    _SNOWFLAKE_DELETED BOOLEAN
+) CHANGE_TRACKING = TRUE COMMENT = 'CDC_SAMPLE_KIT';
+
+CREATE TABLE IX01_DEV."00_ELT_OPF".product_prices (
+    "product_id" NUMBER(38,0),
+    "effective_date" DATE,
+    "price" NUMBER(38,2),
+    _SNOWFLAKE_INSERTED_AT TIMESTAMP_NTZ(9),
+    _SNOWFLAKE_UPDATED_AT TIMESTAMP_NTZ(9),
+    _SNOWFLAKE_DELETED BOOLEAN
+) CHANGE_TRACKING = TRUE COMMENT = 'CDC_SAMPLE_KIT';

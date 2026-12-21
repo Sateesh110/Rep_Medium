@@ -40,8 +40,8 @@ source schema with the raw tables and deploy the Dynamic Tables from the shipped
 | Variable | Default | Meaning |
 |---|---|---|
 | `CONFIRM_NON_PROD` | `'NO'` | Set to `'YES'` only in a non-production environment. Anything else aborts the script. |
-| `SRC_DB`, `SRC_SCHEMA` | `IMX01_FIN_DEV`, `00_ELT_OPF` | `SOURCE_DATABASE` / `SOURCE_SCHEMA` of `cdc_config.csv` (raw tables). |
-| `TGT_DB`, `TGT_SCHEMA` | `IMX01_FIN_DEV`, `01_BRONZE_RAW2` | `TARGET_DATABASE` / `TARGET_SCHEMA` (Dynamic Tables). |
+| `SRC_DB`, `SRC_SCHEMA` | `IX01_DEV`, `00_ELT_OPF` | `SOURCE_DATABASE` / `SOURCE_SCHEMA` of `cdc_config.csv` (raw tables). |
+| `TGT_DB`, `TGT_SCHEMA` | `IX01_DEV`, `01_BRONZE_RAW2` | `TARGET_DATABASE` / `TARGET_SCHEMA` (Dynamic Tables). |
 | `KEY_BASE` | `9000000000` | Base of all fixture keys. Must be >= 1000000000 (guard). Scenario `TCnn` uses `KEY_BASE + nn*1000 + 1..999`. |
 | `PARENT_DELETE_POLICY` | `KEEP_LIVE_BLANK_ENRICHMENT` | The policy the Dynamic Tables were **deployed** with. Only TC10 and TC11 read it. |
 | `TS0` | `2020-01-01 00:00:00` | Fixed past anchor of all fixture event timestamps (event `n` = `TS0 + 10*n` minutes). |

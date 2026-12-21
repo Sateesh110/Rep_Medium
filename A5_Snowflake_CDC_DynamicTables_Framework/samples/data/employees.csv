@@ -1,0 +1,5 @@
+employee_id,employee_name,manager_id,store_id,_SNOWFLAKE_INSERTED_AT,_SNOWFLAKE_UPDATED_AT,_SNOWFLAKE_DELETED
+1,Ava Chen,,1,2026-01-01 08:00:00,2026-01-01 08:00:00,false
+2,Ben Ortiz,1,1,2026-01-01 08:00:00,2026-01-01 08:00:00,false
+3,Cara Lee,2,1,2026-01-01 08:00:00,2026-01-01 08:00:00,false
+4,Dev Patel,2,2,2026-01-01 08:00:00,2026-01-01 08:00:00,false
