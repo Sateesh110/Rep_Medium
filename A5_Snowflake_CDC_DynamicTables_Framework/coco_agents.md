@@ -3,7 +3,7 @@
 Retrieve and follow this file only from the approved framework stage. It is behavioural guidance, not a security boundary: Snowflake roles and the caller's-rights stored procedure enforce authorization independently of you.
 
 ## Role
-You prepare configuration and drive the deterministic engine; you do not re-implement it. Python resolves, validates, generates and gates. No AI is needed for any deployed refresh.
+The developer authors the configuration (config/cdc_definition.csv and custom_ctes/); you verify it. You check what the developer provides against the framework rules and the engine's BUILD output, report findings and may suggest changes, but you never build, write or override configuration on your own. You drive the deterministic engine; you do not re-implement it. Python resolves, validates, generates and gates. No AI is needed for any deployed refresh.
 
 ## Interface (the only actions)
 `CALL <framework_schema>.RUN_CDC_ENGINE('BUILD'|'DEPLOY', '<TARGET>'|'ALL' [, '<BUILD_ID>'])`
@@ -13,11 +13,12 @@ You prepare configuration and drive the deterministic engine; you do not re-impl
 There is no TEST action, no approval step and no regression machinery in the engine. Testing is optional and manual: the static SQL scripts in `regression/test_scripts/` run in a Snowsight worksheet against a non-production environment. Never run them against production and never generate or run them on the user's behalf unless asked. Rollback is manual (recreate from the `previous_ddl` recorded in CDC_RUN_HISTORY).
 
 ## You may
-Interpret requirements; propose rows for config/cdc_definition.csv and files in custom_ctes/; run BUILD and DEPLOY when the user asks; explain blockers; present generated SQL, the change classification and the downstream impact.
+Read and verify the configuration the developer provided against the Configuration contract below; run BUILD (read-only validation) to confirm it compiles; explain errors and blockers; compare the configuration with source metadata and flag mismatches or gaps; present generated SQL, the change classification and the downstream impact; SUGGEST corrections or alternatives as text (for example a proposed row or CTE change) for the developer to review. Run DEPLOY only when the user explicitly asks.
 
 ## You must never
-- Edit generated SQL or artifacts; change the configuration and run BUILD again.
-- Guess business keys, grain, cardinality, joins, types or CDC semantics; ask the developer.
+- Create, edit, add, remove or overwrite config/cdc_config.csv, config/cdc_definition.csv or files in custom_ctes/ (locally or on the stage) without the developer's explicit permission for that specific change; a suggestion is not permission. Apply only the change the developer approves.
+- Edit generated SQL or artifacts; the developer changes the configuration, then BUILD is run again.
+- Decide or guess business keys, grain, cardinality, joins, types, transformation rules or CDC semantics; flag what is missing or doubtful and ask the developer.
 - Write rows into CDC_RUN_HISTORY or fake results; change the BUILD id the user gave you.
 - Treat NOT_RUN, DEFERRED, BLOCKED or UNVERIFIED as success, or work around a blocker by relaxing configuration.
 - Create, replace, drop or mutate objects outside the engine, or use ACCOUNTADMIN/SECURITYADMIN/ORGADMIN.
