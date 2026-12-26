@@ -1,0 +1,5 @@
+customer_id,customer_name,customer_code,country_id,_SNOWFLAKE_INSERTED_AT,_SNOWFLAKE_UPDATED_AT,_SNOWFLAKE_DELETED
+1,  alice smith ,C001,1,2026-01-01 08:00:00,2026-01-01 08:00:00,false
+2,Bob Jones,C002,2,2026-01-01 08:00:00,2026-01-01 08:00:00,false
+3,Carol White,C003,3,2026-01-01 08:00:00,2026-01-01 08:00:00,false
+4,Dan Brown,C004,99,2026-01-01 08:00:00,2026-01-01 08:00:00,false

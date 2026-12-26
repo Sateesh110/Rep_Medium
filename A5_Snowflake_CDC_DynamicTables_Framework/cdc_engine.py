@@ -26,13 +26,16 @@ import uuid
 from collections import OrderedDict, defaultdict
 from pathlib import Path
 
-FRAMEWORK_VERSION = "4.0.0"
+FRAMEWORK_VERSION = "v5"
 ACTIONS = ("BUILD", "DEPLOY")
 STATUSES = ("PASS", "FAIL", "ERROR", "BLOCKED", "NOT_RUN", "DEFERRED")
 
-DEFINITION_FIELDS = ["target_table", "target_attributes", "source_table", "source_attribute", "source_object_role",
-                     "source_primary_key", "join_condition", "target_mapping_type", "target_expression",
+DEFINITION_FIELDS = ["target_table", "target_database", "target_schema", "target_lag", "refresh_mode", "initialize", "parent_delete_policy",
+                     "target_attributes", "source_table", "source_attribute", "source_object_role",
+                     "source_primary_key", "join_condition", "source_filter", "filter_action", "target_mapping_type", "target_expression",
                      "target_data_type", "cte_file", "target_mapping_enabled"]
+# per-target overrides of the global configuration key of the same name; blank = the global value
+TARGET_SETTINGS = {"target_lag": "TARGET_LAG", "refresh_mode": "REFRESH_MODE", "initialize": "INITIALIZE", "parent_delete_policy": "PARENT_DELETE_POLICY"}
 CONFIG_FIELDS = ["config_group", "config_key", "config_value", "optional_values", "data_type", "ordinal_position",
                  "description"]
 META_COLUMNS = ["SOURCE_NAME", "FILE_NAME", "SNF_CDC_STATUS", "SNF_DELETED_FLAG", "SF_INSERT_TIMESTAMP",
@@ -40,7 +43,7 @@ META_COLUMNS = ["SOURCE_NAME", "FILE_NAME", "SNF_CDC_STATUS", "SNF_DELETED_FLAG"
 ROLES = ("DRIVER", "LOOKUP", "CHILD", "BRIDGE")
 MAPPING_TYPES = ("COLUMN", "ENRICH", "AGGREGATE", "DERIVED", "TRANSFORM", "CTE")
 FORBIDDEN_ROLES = ("ACCOUNTADMIN", "SECURITYADMIN", "ORGADMIN")
-LOC_SRC, LOC_TGT = "@@SRC@@", "@@TGT@@"          # location tokens inside SQL templates
+LOC_SRC = "@@SRC@@"                                # location token of the raw source schema inside SQL templates (target locations are written in full)
 
 
 # ------------------------------------------------------------------ errors and small helpers
@@ -161,7 +164,7 @@ def final_select_names(sql):
 
 
 _OBJ_RE = re.compile(r"[A-Za-z0-9_$]+")
-_COL_RE = re.compile(r"[A-Za-z_][A-Za-z0-9_$]*")
+_COL_RE = re.compile(r"[A-Za-z0-9_][A-Za-z0-9_$]*")      # a quoted column may start with a digit (e.g. "2d3d")
 _TYPE_RE = re.compile(r"^[A-Za-z][A-Za-z0-9_]*(?:\(\s*\d+(?:\s*,\s*\d+)?\s*\))?$")
 
 
@@ -197,6 +200,22 @@ def qcol(s):
 def literal(s):
     """Snowflake string literal: a backslash is an escape character inside '...', so it is doubled as well as the quote."""
     return "'" + s.replace("\\", "\\\\").replace("'", "''") + "'"
+
+
+class Quoted(str):
+    """An identifier that is already rendered (double-quoted as given); ``render`` and ``src_ident`` leave it alone."""
+
+
+def src_ident(s, quote):
+    """Identifier of a raw (Openflow) source object.  QUOTE_SOURCE_COLUMNS=TRUE: the name is quoted exactly as given, because Openflow creates
+    case-sensitive lower / mixed-case tables and schemas.  FALSE: the usual upper-case folding."""
+    if isinstance(s, Quoted):
+        return str(s)
+    if not quote:
+        return ident(s)
+    if not valid_object_name(s):
+        raise EngineError(f"Invalid identifier: {s!r}")
+    return '"' + s + '"'
 
 
 def parse_lag_seconds(lag):
@@ -248,6 +267,35 @@ class StagePackage(Package):
         return self.stage
 
 
+# configuration tables in the framework schema: input name -> (table, column order, ordering column)
+CONFIG_TABLES = {"config/cdc_config.csv": ("CDC_CONFIG", CONFIG_FIELDS, "ORDINAL"),
+                 "config/cdc_definition.csv": ("CDC_DEFINITION", DEFINITION_FIELDS, "LINE_NO")}
+
+
+class TablePackage(StagePackage):
+    """Stage package whose configuration comes from the CDC_CONFIG / CDC_DEFINITION tables of the framework schema.  Each table is rendered as
+    the CSV text the loaders already validate (row order = its ordering column), so validation, digests and change detection are unchanged."""
+
+    def __init__(self, session, stage_path, schema):
+        super().__init__(session, stage_path)
+        self.schema = schema
+
+    def read_text(self, rel):
+        if rel not in CONFIG_TABLES:
+            return super().read_text(rel)
+        table, fields, order = CONFIG_TABLES[rel]
+        cols = ", ".join(f"COALESCE(TO_VARCHAR({f.upper()}), '') AS {f.upper()}" for f in fields)
+        rows = self.session.sql(f"SELECT {cols} FROM {self.schema}.{table} ORDER BY {order}").collect()
+        out = io.StringIO()
+        w = csv.writer(out, lineterminator="\n")
+        w.writerow(fields)
+        w.writerows([r[f.upper()] for f in fields] for r in rows)
+        return out.getvalue()
+
+    def describe(self):
+        return f"{self.schema}.CDC_CONFIG, {self.schema}.CDC_DEFINITION; files from {self.stage}"
+
+
 def read_csv_text(text, label):
     rows = list(csv.reader(io.StringIO(text)))
     if not rows:
@@ -256,37 +304,43 @@ def read_csv_text(text, label):
 
 
 # ------------------------------------------------------------------ global configuration (cdc_config.csv)
+# what a DRIVER row that does not pass its source_filter becomes: kept and flagged deleted, or removed from the target
+FILTER_ACTIONS = ("FLAG_DELETED", "REMOVE")
+# Filter rule: a filter is local (its own source's columns only), source-driven and incrementally decidable (the row alone decides, so it is
+# rechecked only when that row changes).  Only these deterministic scalar functions are accepted; operators (AND/OR/NOT, comparisons, IN, LIKE,
+# ILIKE, BETWEEN, IS [NOT] NULL) and fixed literals need no function.  Time values (CURRENT_DATE, ...) are refused: rows would age without a change.
+FILTER_FUNCTIONS = ("TRIM", "NULLIF", "UPPER", "COALESCE", "TO_VARCHAR", "LENGTH", "CHR", "REGEXP_LIKE")
+_TIME_VALUES = re.compile(r"\b(CURRENT_DATE|CURRENT_TIMESTAMP|CURRENT_TIME|LOCALTIMESTAMP|LOCALTIME|SYSDATE|GETDATE|SYSTIMESTAMP)\b", re.I)
 _ENUMS = {
-    "REFRESH_MODE": ("AUTO", "INCREMENTAL", "FULL"),
+    "REFRESH_MODE": ("AUTO", "INCREMENTAL", "FULL", "CUSTOM_INCREMENTAL"),
     "INITIALIZE": ("ON_CREATE", "ON_SCHEDULE"),
     "QUOTE_SOURCE_COLUMNS": ("TRUE", "FALSE"),
 }
 # value -> reason when the value is valid for the CSV contract but the engine does not implement it (explicit blocker)
 _UNSUPPORTED = {
-    "REFRESH_STRATEGY": {"CUSTOM_INCREMENTAL": "CUSTOM_INCREMENTAL is not implemented; it stays blocked"},
     "DEFAULT_JOIN_TYPE": {"INNER": "INNER joins are not implemented; only LEFT is"},
 }
 _ALLOWED_VALUES = {
-    "REFRESH_STRATEGY": ("NATIVE", "CUSTOM_INCREMENTAL"),
     "PARENT_DELETE_POLICY": ("KEEP_LIVE_BLANK_ENRICHMENT", "PROPAGATE_DELETE"),
+    "FILTER_ACTION": FILTER_ACTIONS,
     "MISSING_PARENT_POLICY": ("KEEP_CHILD",),
     "DEFAULT_JOIN_TYPE": ("LEFT", "INNER"),
     "DEFAULT_DEDUPLICATION": ("LATEST_TIMESTAMP",),
     "RETAIN_DELETED_ROWS": ("TRUE",),
 }
-_NAME_KEYS = ("SOURCE_DATABASE", "SOURCE_SCHEMA", "TARGET_DATABASE", "TARGET_SCHEMA", "WAREHOUSE")
+_NAME_KEYS = ("SOURCE_DATABASE", "SOURCE_SCHEMA", "WAREHOUSE")
 _COLUMN_KEYS = ("INSERTED_AT", "DT_INSERTED_AT", "UPDATED_AT", "DT_UPDATED_AT", "DELETED_FLAG", "DT_DELETED_FLAG")
 _OPTIONAL_DEFAULTS = {"ROLE": "SYSADMIN", "CONNECTION": "DEFAULT"}
-REQUIRED_KEYS = (_NAME_KEYS + ("SOURCE_NAME", "FILE_NAME", "TARGET_LAG", "REFRESH_STRATEGY", "REFRESH_MODE",
+REQUIRED_KEYS = (_NAME_KEYS + ("SOURCE_NAME", "FILE_NAME", "TARGET_LAG", "REFRESH_MODE",
                                "INITIALIZE", "QUOTE_SOURCE_COLUMNS") + _COLUMN_KEYS +
-                 ("PARENT_DELETE_POLICY", "MISSING_PARENT_POLICY", "DEFAULT_JOIN_TYPE", "DEFAULT_DEDUPLICATION",
+                 ("PARENT_DELETE_POLICY", "FILTER_ACTION", "MISSING_PARENT_POLICY", "DEFAULT_JOIN_TYPE", "DEFAULT_DEDUPLICATION",
                   "RETAIN_DELETED_ROWS"))
 
 
 def load_config(text):
     """Return (config dict, blockers).  The CSV structure is preserved; every value is validated, none is defaulted
     silently except ROLE and CONNECTION, whose documented defaults are applied and reported."""
-    blockers, cfg = [], OrderedDict()
+    blockers, cfg, types = [], OrderedDict(), {}
     header, rows = read_csv_text(text, "cdc_config.csv")
     if header != CONFIG_FIELDS:
         return cfg, [blocker("CFG_HEADER", f"cdc_config.csv header must be {','.join(CONFIG_FIELDS)}")]
@@ -295,9 +349,12 @@ def load_config(text):
         if k in cfg:
             blockers.append(blocker("CFG_DUPLICATE_KEY", f"cdc_config.csv: duplicate key {k}"))
         cfg[k] = r["config_value"].strip()
+        types[k] = (r["data_type"] or "").strip()
     known = set(REQUIRED_KEYS) | set(_OPTIONAL_DEFAULTS)
     for k in cfg:
-        if k not in known:
+        if k in ("TARGET_DATABASE", "TARGET_SCHEMA"):
+            blockers.append(blocker("CFG_UNKNOWN_KEY", f"cdc_config.csv: {k} moved to cdc_definition.csv (target_database / target_schema, per target table); remove it from the configuration"))
+        elif k not in known:
             blockers.append(blocker("CFG_UNKNOWN_KEY", f"cdc_config.csv: unknown key {k}; the engine does not ignore configuration it does not understand"))
     for k in REQUIRED_KEYS:
         if k not in cfg:
@@ -317,9 +374,9 @@ def load_config(text):
     for k in _COLUMN_KEYS:
         if not valid_column_name(cfg[k]):
             bad("CFG_VALUE", f"{k}: {cfg[k]!r} is not a valid column name")
-    for k, allowed in _ENUMS.items():
-        if cfg[k].upper() not in allowed:
-            bad("CFG_VALUE", f"{k}: {cfg[k]!r} must be one of {', '.join(allowed)}")
+    for k in ("QUOTE_SOURCE_COLUMNS",):
+        if cfg[k].upper() not in _ENUMS[k]:
+            bad("CFG_VALUE", f"{k}: {cfg[k]!r} must be one of {', '.join(_ENUMS[k])}")
     for k, allowed in _ALLOWED_VALUES.items():
         v = cfg[k].upper()
         if v not in allowed:
@@ -328,30 +385,57 @@ def load_config(text):
             bad("CFG_UNSUPPORTED", f"{k}={v}: {_UNSUPPORTED[k][v]}")
     if cfg["ROLE"].upper() in FORBIDDEN_ROLES:
         bad("CFG_ROLE", f"ROLE {cfg['ROLE']} is an account-administrator role and is refused")
-    secs = parse_lag_seconds(cfg["TARGET_LAG"])
-    if cfg["TARGET_LAG"].upper() == "DOWNSTREAM":
-        bad("CFG_UNSUPPORTED", "TARGET_LAG=DOWNSTREAM cannot be the global lag: terminal tables need a fixed lag and "
-                               "per-target freshness exceptions have no approved mechanism; use a fixed lag")
-    elif secs is None:
-        bad("CFG_VALUE", f"TARGET_LAG {cfg['TARGET_LAG']!r} must look like '15 minutes'")
-    elif secs < 60:
-        bad("CFG_VALUE", "TARGET_LAG must be at least 1 minute")
-    if len(cfg["SOURCE_NAME"]) > 50 or not cfg["SOURCE_NAME"]:
-        bad("CFG_VALUE", "SOURCE_NAME must be 1-50 characters")
-    if len(cfg["FILE_NAME"]) > 100 or not cfg["FILE_NAME"]:
-        bad("CFG_VALUE", "FILE_NAME must be 1-100 characters")
-    if (cfg.get("SOURCE_DATABASE", "").upper(), cfg.get("SOURCE_SCHEMA", "").upper()) == \
-            (cfg.get("TARGET_DATABASE", "").upper(), cfg.get("TARGET_SCHEMA", "").upper()):
-        bad("CFG_VALUE", "source and target schema must differ")
+    for p in refresh_problems({k: cfg[k] for k in TARGET_SETTINGS.values()}):
+        bad("CFG_VALUE", p)
+    for k, n in (("SOURCE_NAME", 50), ("FILE_NAME", 100)):
+        if len(cfg[k]) > n or not cfg[k]:
+            bad("CFG_VALUE", f"{k} must be 1-{n} characters")
+        if not valid_type(types.get(k, "")):
+            bad("CFG_VALUE", f"{k}: data_type {types.get(k)!r} is not a valid type with explicit length")
+    cfg["_TYPES"] = {k: types[k] for k in ("SOURCE_NAME", "FILE_NAME")}     # column types of the constant metadata columns
     return cfg, blockers
 
 
+def refresh_problems(s):
+    """Problems of one set of refresh settings {TARGET_LAG, REFRESH_MODE, INITIALIZE, PARENT_DELETE_POLICY} (global or effective per target)."""
+    out = []
+    for k in ("REFRESH_MODE", "INITIALIZE"):
+        if s[k].upper() not in _ENUMS[k]:
+            out.append(f"{k}: {s[k]!r} must be one of {', '.join(_ENUMS[k])}")
+    if s["PARENT_DELETE_POLICY"].upper() not in _ALLOWED_VALUES["PARENT_DELETE_POLICY"]:
+        out.append(f"PARENT_DELETE_POLICY: {s['PARENT_DELETE_POLICY']!r} must be one of {', '.join(_ALLOWED_VALUES['PARENT_DELETE_POLICY'])}")
+    if s["TARGET_LAG"].upper() != "DOWNSTREAM":
+        secs = parse_lag_seconds(s["TARGET_LAG"])
+        if secs is None:
+            out.append(f"TARGET_LAG {s['TARGET_LAG']!r} must be DOWNSTREAM or look like '15 minutes'")
+        elif secs < 60:
+            out.append("TARGET_LAG must be at least 1 minute")
+    if s["REFRESH_MODE"].upper() == "CUSTOM_INCREMENTAL" and s["INITIALIZE"].upper() != "ON_SCHEDULE":
+        out.append("INITIALIZE must be ON_SCHEDULE when REFRESH_MODE is CUSTOM_INCREMENTAL (Snowflake supports no other value)")
+    return out
+
+
 # ------------------------------------------------------------------ business definition (cdc_definition.csv)
+def target_location(rows):
+    """(database, schema) a target is created in: the first non-blank value on its rows (load_definition rejects conflicts and gaps)."""
+    db = next((r["target_database"] for r in rows if r.get("target_database")), "")
+    sch = next((r["target_schema"] for r in rows if r.get("target_schema")), "")
+    return db, sch
+
+
+def loc_sql(loc):
+    return ".".join(ident(x) for x in loc)
+
+
+def loc_key(loc):
+    return ".".join(loc).replace('"', "").upper()
+
+
 def load_definition(text):
     """Return (OrderedDict target -> enabled rows in file order, global blockers, counts)."""
     header, rows = read_csv_text(text, "cdc_definition.csv")
     if header != DEFINITION_FIELDS:
-        return OrderedDict(), [blocker("DEF_HEADER", "cdc_definition.csv must have exactly these 12 attributes in order: " + ",".join(DEFINITION_FIELDS))], {}
+        return OrderedDict(), [blocker("DEF_HEADER", f"cdc_definition.csv must have exactly these {len(DEFINITION_FIELDS)} attributes in order: " + ",".join(DEFINITION_FIELDS))], {}
     targets, blockers, disabled = OrderedDict(), [], 0
     for n, r in enumerate(rows, start=2):
         r = {k: (v or "").strip() for k, v in r.items()}
@@ -367,7 +451,25 @@ def load_definition(text):
             disabled += 1
             continue
         targets.setdefault(r["target_table"], []).append(r)
+    for t, trs in targets.items():                            # target_database / target_schema: one value per target, written on at least one of its rows
+        for col in ("target_database", "target_schema"):
+            vals = {r[col] for r in trs if r[col]}
+            if not vals:
+                blockers.append(blocker("DEF_LOCATION", f"{col} is not given on any enabled row of {t}; every target declares where it is created", t))
+            elif len(vals) > 1:
+                blockers.append(blocker("DEF_LOCATION", f"{col} of {t} has conflicting values: {', '.join(sorted(vals))}", t))
+            elif not valid_object_name(next(iter(vals))):
+                blockers.append(blocker("DEF_LOCATION", f"{col} {next(iter(vals))!r} of {t} is not a valid Snowflake object name", t))
+        for col in TARGET_SETTINGS:                           # optional per-target settings: at most one value per target
+            vals = {r[col].upper() for r in trs if r[col]}
+            if len(vals) > 1:
+                blockers.append(blocker("DEF_SETTING", f"{col} of {t} has conflicting values: {', '.join(sorted(vals))}", t))
     return targets, blockers, {"rows": len(rows), "disabled_rows": disabled}
+
+
+def target_settings(cfg, rows):
+    """Effective refresh settings of one target: its cdc_definition.csv value, else the global cdc_config.csv value."""
+    return {key: next((r[col] for r in rows if r.get(col)), cfg[key]) for col, key in TARGET_SETTINGS.items()}
 
 
 class Obj:
@@ -376,6 +478,7 @@ class Obj:
     def __init__(self, alias, base, role, keys, join, line):
         self.alias, self.base, self.role, self.keys, self.join, self.line = alias, base, role, keys, join, line
         self.pairs, self.parent, self.branch, self.iid, self.is_dt = [], None, None, alias, False
+        self.filter, self.filter_action = "", ""                # source_filter ({column} condition) and, for a driver, its filter_action
 
     def __repr__(self):
         return f"Obj({self.iid}:{self.base}:{self.role})"
@@ -384,6 +487,7 @@ class Obj:
 class TargetModel:
     def __init__(self, name, rows):
         self.name, self.rows = name, rows
+        self.loc = target_location(rows)                      # (database, schema) the target is created in
         self.objects = OrderedDict()                          # iid -> Obj
         self.branches = []                                    # driver Objs, one per independent branch
         self.mappings = []                                    # rows that produce a target attribute
@@ -433,6 +537,7 @@ def parse_join(obj, text, aliases):
 
 
 _SQL_WORDS = set("""
+LOCALTIMESTAMP LOCALTIME
 ALL AND ANY AS ASC BETWEEN BY CASE CAST CURRENT_DATE CURRENT_TIME CURRENT_TIMESTAMP DESC DISTINCT ELSE END ESCAPE EXISTS FALSE
 FILTER FIRST FOLLOWING FROM IGNORE ILIKE IN INTERVAL IS LAST LIKE NOT NULL NULLS OR OVER PARTITION PRECEDING RANGE RESPECT RLIKE
 ROWS SELECT THEN TRUE UNBOUNDED WHEN WHERE WITHIN GROUP ORDER
@@ -478,12 +583,17 @@ def resolve_target(name, rows, cfg, registered):
     """
     m = TargetModel(name, rows)
     m.dt_sources = {b.upper() for b in registered}
+    m.settings = target_settings(cfg, rows)
+    for p in refresh_problems(m.settings):
+        m.block("DEF_SETTING", p)
+    if loc_key(m.loc) == f"{cfg['SOURCE_DATABASE']}.{cfg['SOURCE_SCHEMA']}".upper():
+        m.block("DEF_LOCATION", f"target {m.loc[0]}.{m.loc[1]} is the raw source schema; source and target schema must differ")
     decl = OrderedDict()                                      # (ALIAS_UPPER, normalised join) -> Obj
     for r in rows:
         line = r["_line"]
         if not r["source_table"]:
-            if r["source_object_role"] or r["source_primary_key"] or r["join_condition"]:
-                m.block("DEF_SOURCE", f"line {line}: role, key or join given without a source_table")
+            if r["source_object_role"] or r["source_primary_key"] or r["join_condition"] or r["source_filter"] or r["filter_action"]:
+                m.block("DEF_SOURCE", f"line {line}: role, key, join or filter given without a source_table")
             continue
         base, alias = parse_source(r["source_table"])
         if base is None:
@@ -491,8 +601,8 @@ def resolve_target(name, rows, cfg, registered):
             continue
         role = r["source_object_role"].upper()
         if not role:
-            if r["source_primary_key"] or r["join_condition"]:
-                m.block("DEF_SOURCE", f"line {line}: key or join given on {alias} without a source_object_role")
+            if r["source_primary_key"] or r["join_condition"] or r["source_filter"] or r["filter_action"]:
+                m.block("DEF_SOURCE", f"line {line}: key, join or filter given on {alias} without a source_object_role (declare it on the source's declaration row)")
             continue
         if role not in ROLES:
             m.block("DEF_ROLE", f"line {line}: source_object_role {r['source_object_role']!r} must be one of {', '.join(ROLES)}")
@@ -508,14 +618,44 @@ def resolve_target(name, rows, cfg, registered):
         k = (alias.upper(), _norm_join(join))
         prev = decl.get(k)
         if prev is not None:
-            if (prev.base, prev.role, prev.keys) != (base, role, keys):
+            if (prev.base, prev.role, prev.keys) != (base, role, keys) or (r["source_filter"] and r["source_filter"] != prev.filter) \
+                    or (r["filter_action"] and r["filter_action"].upper() != prev.filter_action):
                 m.block("DEF_CONFLICT", f"line {line}: conflicting definitions of source {alias} with the same join (first declared on line {prev.line})")
             continue
         clash = [o for o in decl.values() if o.alias.upper() == alias.upper() and (o.role in ("DRIVER", "BRIDGE") or role in ("DRIVER", "BRIDGE"))]
         if clash:
             m.block("DEF_CONFLICT", f"line {line}: conflicting definitions of source {alias} (first declared on line {clash[0].line}); a driver alias is unique")
             continue
-        decl[k] = Obj(alias, base, role, keys, join, line)
+        decl[k] = o = Obj(alias, base, role, keys, join, line)
+        o.filter, o.filter_action = r["source_filter"], r["filter_action"].upper()
+        if o.filter:
+            why = unsafe_expression(o.filter)
+            refs = sorted(expression_refs(o.filter))
+            if why:
+                m.block("DEF_FILTER", f"line {line}: source_filter of {alias} {why}")
+            elif refs:
+                m.block("DEF_FILTER", f"line {line}: source_filter of {alias} has bare identifiers {refs}; reference its columns as {{column}}")
+            elif not re.search(r"\{[^{}]+\}", o.filter):
+                m.block("DEF_FILTER", f"line {line}: source_filter of {alias} reads no column of the source")
+            masked = re.sub(r"\{[^{}]*\}", " ", mask_sql(o.filter))
+            if re.search(r"\bSELECT\b", masked, re.I):
+                m.block("DEF_FILTER", f"line {line}: source_filter of {alias} contains a subquery: filters are local to their source")
+            funcs = sorted({f.upper() for f in re.findall(r"([A-Za-z_][\w$]*)\s*\(", masked)} - set(FILTER_FUNCTIONS) - _SQL_WORDS)
+            if _TIME_VALUES.search(masked):
+                m.block("DEF_FILTER", f"line {line}: source_filter of {alias} uses {_TIME_VALUES.search(masked).group(1).upper()}: a time-based filter is not "
+                                      f"incrementally decidable; compare with a fixed literal instead")
+            if funcs:
+                m.block("DEF_FILTER", f"line {line}: source_filter of {alias} uses {', '.join(funcs)}; only {', '.join(FILTER_FUNCTIONS)} are allowed in a filter")
+            if any("." in t for t in re.findall(r"\{([^{}]+)\}", o.filter)):
+                m.block("DEF_FILTER", f"line {line}: source_filter of {alias} must read only its own columns as {{column}} (no {{alias.column}}): "
+                                      f"filters are local to their source")
+        if o.filter_action:
+            if o.filter_action not in FILTER_ACTIONS:
+                m.block("DEF_FILTER", f"line {line}: filter_action {r['filter_action']!r} must be one of {', '.join(FILTER_ACTIONS)}")
+            elif not o.filter or role not in ("DRIVER", "BRIDGE"):
+                m.block("DEF_FILTER", f"line {line}: filter_action applies only to a DRIVER or BRIDGE source that has a source_filter")
+        if o.filter and role in ("DRIVER", "BRIDGE") and not o.filter_action:
+            o.filter_action = cfg["FILTER_ACTION"].upper()
     by_alias = defaultdict(list)
     for o in decl.values():
         by_alias[o.alias.upper()].append(o)
@@ -530,6 +670,8 @@ def resolve_target(name, rows, cfg, registered):
         if d.join:
             m.block("DEF_JOIN", f"driver {d.alias} cannot have a join_condition")
     m.branches = drivers
+    if len(drivers) > 1 and any(o.filter for o in decl.values()):
+        m.block("DEF_FILTER", "source_filter is not allowed on a target with several drivers: it would add a multi-driver dependency")
     pending = []
     for o in decl.values():
         if o.role in ("DRIVER", "BRIDGE"):
@@ -892,7 +1034,9 @@ class Compiler:
     def __init__(self, cfg, model, registry, read_cte, snapshot=None):
         self.cfg, self.m, self.registry, self.read_cte, self.snapshot = cfg, model, registry, read_cte, snapshot
         self.quote = cfg["QUOTE_SOURCE_COLUMNS"].upper() == "TRUE"
-        self.propagate = cfg["PARENT_DELETE_POLICY"].upper() == "PROPAGATE_DELETE"
+        self.settings = model.settings                       # effective TARGET_LAG / REFRESH_MODE / INITIALIZE / PARENT_DELETE_POLICY
+        self.propagate = self.settings["PARENT_DELETE_POLICY"].upper() == "PROPAGATE_DELETE"
+        self.ci = self.settings["REFRESH_MODE"].upper() == "CUSTOM_INCREMENTAL"
 
     # -- helpers
     def fail(self, code, msg):
@@ -905,8 +1049,8 @@ class Compiler:
     def rcol(self, o, name):
         if o.is_dt or self.quote:
             return qcol(name)
-        if not valid_column_name(name):
-            raise EngineError(f"Invalid column name: {name!r}")
+        if not valid_column_name(name) or name[0].isdigit():
+            raise EngineError(f"Invalid column name: {name!r} (a column starting with a digit needs QUOTE_SOURCE_COLUMNS=TRUE)")
         return name.upper()
 
     def tokens(self, expr, default):
@@ -927,6 +1071,10 @@ class Compiler:
                 continue
             out.append((tok, o, c))
         return out
+
+    def fsql(self, o, prefix):
+        """source_filter of ``o`` with its {column} placeholders resolved against ``prefix`` (a stage alias with a dot, or '' inside the stage)."""
+        return re.sub(r"\{([^{}]+)\}", lambda mo: prefix + self.rcol(o, mo.group(1)), o.filter)
 
     def compile(self):
         try:
@@ -958,6 +1106,11 @@ class Compiler:
             for p, pc, oc in o.pairs:
                 needs[p].add(pc)
                 needs[o.iid].add(oc)
+            for col in re.findall(r"\{([^{}.]+)\}", o.filter):     # a filter reads only its own source (resolve_target refuses {alias.column})
+                if valid_column_name(col):
+                    needs[o.iid].add(col)
+                else:
+                    self.fail("DEF_FILTER", f"source_filter of {o.alias}: invalid column in placeholder {{{col}}}")
         for iid, o in m.objects.items():
             if not o.is_dt:
                 continue
@@ -975,7 +1128,7 @@ class Compiler:
         def q(iid, k):
             return f"{sa[iid]}.{self.rcol(m.objects[iid], k)}"
 
-        stages, deleted, versions, raw_req = [], {}, {}, {}
+        stages, deleted, versions, raw_req, locs = [], {}, {}, {}, {}
         dt_req = {}
         for iid, o in m.objects.items():
             if o.is_dt:
@@ -983,15 +1136,23 @@ class Compiler:
         for iid, o in m.objects.items():
             ins_c, upd_c, flag_c = audit[iid]
             cols = ", ".join(self.rcol(o, x) for x in sorted(needs[iid]))
-            loc = (LOC_TGT if o.is_dt else LOC_SRC) + "." + ident(o.base)
+            if o.is_dt:
+                up_loc = (self.registry.get(o.base.upper()) or {}).get("loc") or loc_sql(m.loc)
+                loc = up_loc + "." + ident(o.base)
+            else:
+                loc = LOC_SRC + "." + src_ident(o.base, self.quote)
+            locs[iid] = loc
             sql = f"SELECT {cols} FROM {loc}"
             if not o.is_dt:
                 raw_req.setdefault(o.base, set()).update(needs[iid])
                 part = ", ".join(self.rcol(o, k) for k in o.keys)
                 sql += (f" QUALIFY ROW_NUMBER() OVER (PARTITION BY {part} ORDER BY {self.rcol(o, upd_c)} DESC NULLS LAST, "
                         f"{self.rcol(o, flag_c)} DESC NULLS LAST, HASH({cols})) = 1")
+            if o.filter and o.role in ("LOOKUP", "CHILD"):    # after the latest version per key: a filtered-out lookup is a missing parent, a child is not aggregated
+                sql = f"SELECT * FROM ({sql}) WHERE COALESCE({self.fsql(o, '')},FALSE)"
             stages.append(f"{sa[iid]} AS ({sql})")
             deleted[iid], versions[iid] = q(iid, flag_c), q(iid, upd_c)
+        src_count = len(stages)                               # stages 0..src_count-1: one deduplicated current-state stage per source, in m.objects order
 
         agg_rows = defaultdict(list)
         for r in m.mappings:
@@ -1063,6 +1224,7 @@ class Compiler:
         base_order = [n for n in order if n.upper() in rows_by]
         keymap = {b.iid: {} for b in m.branches}
         branch_sql = []
+        filtered = self.ci and any(b.filter for b in m.branches)
         for bi, b in enumerate(m.branches):
             cols = []
             for n in base_order:
@@ -1086,12 +1248,19 @@ class Compiler:
             vlist = [versions[i] for i in branch_objs]
             ver = vlist[0] if len(vlist) == 1 else "GREATEST_IGNORE_NULLS(" + ", ".join(vlist) + ")"
             flag_src = [deleted[b.iid]] + ([deleted[i] for i in branch_objs if m.objects[i].role == "LOOKUP"] if self.propagate else [])
+            passes, where = f"COALESCE({self.fsql(b, sa[b.iid] + '.')},FALSE)" if b.filter else "TRUE", ""
+            if b.filter and b.filter_action == "FLAG_DELETED":
+                flag_src.append(f"NOT {passes}")
+            elif b.filter and not self.ci:                    # REMOVE, native: the row is simply not part of the result
+                where = f" WHERE {passes}"
             flag = "(" + " OR ".join(f"COALESCE({f},FALSE)" for f in flag_src) + ")" if len(flag_src) > 1 else f"COALESCE({flag_src[0]},FALSE)"
             cols += [f"{literal(c['SOURCE_NAME'])} AS SOURCE_NAME", f"{literal(c['FILE_NAME'])} AS FILE_NAME",
                      f"IFF({flag},'DELETE',IFF({ver}={ins},'INSERT','UPDATE')) AS SNF_CDC_STATUS", f"{flag} AS SNF_DELETED_FLAG",
                      f"{ins} AS SF_INSERT_TIMESTAMP", f"{ver} AS SF_UPDATE_TIMESTAMP"]
+            if filtered:                                      # CUSTOM_INCREMENTAL: the MERGE inserts only passing rows (and removes REMOVE rows)
+                cols.append(f"{passes} AS SNF_PASS")
             name = f"resolved_{bi}" if multi else "resolved"
-            stages.append(f"{name} AS (SELECT {', '.join(cols)} FROM {sa[b.iid]} " + " ".join(joins[b.iid]) + ")")
+            stages.append(f"{name} AS (SELECT {', '.join(cols)} FROM {sa[b.iid]} " + " ".join(joins[b.iid]) + where + ")")
             branch_sql.append(name)
         self.stop_if_blocked()
         if multi:
@@ -1099,13 +1268,14 @@ class Compiler:
 
         key, derived, keycols = self._resolve_key(multi, keymap, types, rows_by, deferred, order)
         self.stop_if_blocked()
-        prev, cte_files = "resolved", []
+        prev, cte_files, recalc = "resolved", [], []
         for node in self._order_deferred(deferred, set(order) - {r["target_attributes"] for r in deferred}, keycols if derived else []):
             stage = f"step{len(stages)}"
             if node["kind"] == "cte":
                 spec = self._cte_spec(node, keycols, keycols if multi else m.branches[0].keys)
                 cte_files.append(node["file"])
-                stages.append(f"{stage}_state AS (SELECT * FROM {prev} WHERE NOT SNF_DELETED_FLAG)")
+                recalc.append(spec["recalc_by"])
+                stages.append(f"{stage}_state AS (SELECT * FROM {prev} WHERE NOT SNF_DELETED_FLAG" + (" AND SNF_PASS" if filtered else "") + ")")
                 stages.append(f"{stage}_cte AS (" + re.sub(r"\{\{\s*STATE\s*\}\}", f"{stage}_state", spec["sql"]) + "\n)")
                 extra = ", ".join(f"CAST(b.{qcol(r['source_attribute'].upper())} AS {r['target_data_type']}) AS {qcol(r['target_attributes'])}" for r in node["rows"])
                 on = " AND ".join(f"a.{qcol(k)}=b.{qcol(k.upper())}" for k in keycols)
@@ -1117,27 +1287,122 @@ class Compiler:
         self.stop_if_blocked()
 
         features = self._features(multi, attrs, derived, cte_files)
-        query = "WITH " + ",\n".join(stages) + "\nSELECT " + ", ".join(qcol(n) for n in order + META_COLUMNS) + f" FROM {prev}"
-        lag, mode, init = c["TARGET_LAG"], c["REFRESH_MODE"].upper(), c["INITIALIZE"].upper()
-        # final deployment-ready statement; COPY GRANTS keeps the grants of an existing table when it is replaced
-        template = (f"CREATE OR REPLACE DYNAMIC TABLE\n    {LOC_TGT}.{ident(m.name)}\n    TARGET_LAG = {literal(lag)}\n    WAREHOUSE = {ident(c['WAREHOUSE'])}\n"
-                    f"    REFRESH_MODE = {mode}\n    INITIALIZE = {init}\n    COPY GRANTS\nAS\n{query};\n")
+        columns = order + META_COLUMNS
+        query = "WITH " + ",\n".join(stages) + "\nSELECT " + ", ".join(qcol(n) for n in columns) + f" FROM {prev}"
+        st = self.settings
+        lag = "DOWNSTREAM" if st["TARGET_LAG"].upper() == "DOWNSTREAM" else literal(st["TARGET_LAG"])
+        mode, init = st["REFRESH_MODE"].upper(), st["INITIALIZE"].upper()
+        head = f"CREATE OR REPLACE DYNAMIC TABLE\n    {loc_sql(m.loc)}.{ident(m.name)}"
+        props = f"    TARGET_LAG = {lag}\n    WAREHOUSE = {ident(c['WAREHOUSE'])}\n    REFRESH_MODE = {mode}\n    INITIALIZE = {init}\n    COPY GRANTS\n"
+        meta_types, checked = {}, query
+        if mode == "CUSTOM_INCREMENTAL":
+            if multi:
+                self.fail("PATTERN_UNSUPPORTED", "REFRESH_MODE CUSTOM_INCREMENTAL is not implemented for a target with several drivers")
+            meta_types = self._meta_types(audit)
+            self.stop_if_blocked()
+            source = self._custom_incremental(stages, src_count, sa, locs, keymap, order, prev, recalc, columns + (["SNF_PASS"] if filtered else []))
+            self.stop_if_blocked()
+            coldefs = ",\n".join(f"    {qcol(n)} {types.get(n) or meta_types[n]}" for n in columns)
+            # one MERGE per refresh: the changed keys' current state replaces their rows; deleted rows are kept and flagged
+            if not filtered:
+                actions = "WHEN MATCHED THEN UPDATE ALL BY NAME\nWHEN NOT MATCHED THEN INSERT ALL BY NAME"
+            else:                                             # SNF_PASS is not a column of the target: explicit lists; a never-passing row is never inserted
+                drop = "WHEN MATCHED AND NOT S.SNF_PASS THEN DELETE\n" if m.branches[0].filter_action == "REMOVE" else ""
+                actions = (f"{drop}WHEN MATCHED THEN UPDATE SET " + ", ".join(f"T.{qcol(n)} = S.{qcol(n)}" for n in columns) +
+                           "\nWHEN NOT MATCHED AND S.SNF_PASS THEN INSERT (" + ", ".join(qcol(n) for n in columns) + ") VALUES (" +
+                           ", ".join(f"S.{qcol(n)}" for n in columns) + ")")
+            template = f"{head} (\n{coldefs}\n)\n{props}REFRESH USING (\nMERGE INTO SELF AS T USING (\n{source}\n) AS S\nON T.{qcol(key)} = S.{qcol(key)}\n{actions}\n);\n"
+            checked = source
+        else:
+            # final deployment-ready statement; COPY GRANTS keeps the grants of an existing table when it is replaced
+            template = f"{head}\n{props}AS\n{query};\n"
         outputs = OrderedDict((n, types.get(n)) for n in order)
         for n in META_COLUMNS:
-            outputs[n] = None
+            outputs[n] = meta_types.get(n)
         return {
-            "target": m.name, "template": template, "query_template": query, "key": key,
+            "target": m.name, "location": list(m.loc), "template": template, "query_template": checked, "key": key,
             "key_resolution": {"column": key, "source_key": [list(b.keys) for b in m.branches] if multi else list(m.branches[0].keys), "derived": derived,
                                "components_mapped": keycols,
                                "confirmation": "declared in configuration; composite encoding and NULL handling need human review" if derived else "single declared source key mapped 1:1"},
             "outputs": outputs, "features": sorted(features), "cte_files": cte_files,
-            "delete_policy": "PROPAGATE_DELETE" if self.propagate else "KEEP_LIVE_BLANK_ENRICHMENT",
+            "delete_policy": "PROPAGATE_DELETE" if self.propagate else "KEEP_LIVE_BLANK_ENRICHMENT", "settings": dict(st),
+            "filters": [{"source": o.alias, "role": o.role, "filter": o.filter, "action": o.filter_action or None} for o in m.objects.values() if o.filter],
             "branches": [b.iid for b in m.branches],
             "raw_requirements": {k: sorted(v) for k, v in sorted(raw_req.items())},
             "dt_requirements": {k: sorted(v) for k, v in sorted(dt_req.items())},
             "sources": [{"alias": o.alias, "iid": iid, "branch": o.branch.iid, "object": o.base, "role": o.role,
                          "kind": "DYNAMIC_TABLE" if o.is_dt else "RAW", "key": list(o.keys), "join": o.join or None} for iid, o in m.objects.items()],
         }
+
+    def _meta_types(self, audit):
+        """Column types of the appended metadata columns (an explicit column list is required by REFRESH USING).  SOURCE_NAME / FILE_NAME take the
+        data_type of cdc_config.csv; the timestamps take the type of the driver's audit columns; status and flag are the engine's own values."""
+        b = self.m.branches[0]
+        ins_c, upd_c = audit[b.iid][0], audit[b.iid][1]
+        if b.is_dt:
+            up = (self.registry.get(b.base.upper()) or {}).get("outputs", {})
+            ts = {"SF_INSERT_TIMESTAMP": up.get(ins_c), "SF_UPDATE_TIMESTAMP": up.get(upd_c)}
+        else:
+            cols = ((self.snapshot or {}).get("tables") or {}).get(b.base.upper()) or {}
+            get = lambda n: (cols.get(n) or cols.get(n.upper()) or {}).get("sql_type")
+            ts = {"SF_INSERT_TIMESTAMP": get(ins_c), "SF_UPDATE_TIMESTAMP": get(upd_c)}
+        for n, t in ts.items():
+            if not t:
+                self.fail("TYPE_UNRESOLVED", f"type of {n} cannot be derived from {b.base} without source metadata (CUSTOM_INCREMENTAL needs typed columns)")
+        return {**self.cfg["_TYPES"], "SNF_CDC_STATUS": "VARCHAR(6)", "SNF_DELETED_FLAG": "BOOLEAN", **ts}
+
+    def _custom_incremental(self, stages, src_count, sa, locs, keymap, order, prev, recalc, columns):
+        """MERGE source of a CUSTOM_INCREMENTAL target: the same resolved state as the native query, restricted to the driver keys touched in this
+        refresh.  A key is touched by a change of the driver itself or of any source joined to it (traced back to the driver through the configured
+        joins).  Without custom CTEs the driver is restricted before the joins; with CTEs (which read the whole live state) the result is restricted,
+        widened to every row sharing a RECALCULATE_BY value with a touched row."""
+        m = self.m
+        b = m.branches[0]
+        d = sa[b.iid]
+        late = bool(recalc)
+        drv = d if late else f"{d}_all"
+        keys = [self.rcol(b, k) for k in b.keys]
+        chg, paths = [], [f"SELECT {', '.join(keys)} FROM {d}_chg"]
+        for iid, o in m.objects.items():
+            own = list(b.keys) if o is b else [oc for _, _, oc in o.pairs]
+            chg.append(f"{sa[iid]}_chg AS (SELECT DISTINCT {', '.join(self.rcol(o, x) for x in own)} FROM {locs[iid]} CHANGES(INFORMATION => DEFAULT))")
+            if o is b:
+                continue
+            chain = [o]
+            while chain[-1].parent is not None:
+                chain.append(chain[-1].parent)
+            chain.reverse()                                   # driver ... o
+            sql = f"SELECT DISTINCT {', '.join('a0.' + k for k in keys)} FROM {drv} a0"
+            for i, x in enumerate(chain[1:], start=1):
+                src = f"{sa[x.iid]}_chg" if x is o else sa[x.iid]
+                on = " AND ".join(f"a{i - 1}.{self.rcol(m.objects[p], pc)}=a{i}.{self.rcol(x, oc)}" for p, pc, oc in x.pairs)
+                sql += f" JOIN {src} a{i} ON {on}"
+            paths.append(sql)
+        extra = chg + ["changed_keys AS (" + " UNION ".join(paths) + ")"]
+        out = list(stages)
+        where = ""
+        if not late:
+            idx = list(m.objects).index(b.iid)
+            out[idx] = f"{d}_all" + out[idx][len(d):]
+            on = " AND ".join(f"a.{k}=k.{k}" for k in keys)
+            extra.append(f"{d} AS (SELECT a.* FROM {d}_all a JOIN changed_keys k ON {on})")
+        else:
+            km = [keymap[b.iid].get(k) for k in b.keys]
+            tup = lambda cols: cols[0] if len(cols) == 1 else "(" + ", ".join(cols) + ")"
+            touched = f"{tup([qcol(n) for n in km])} IN (SELECT {', '.join(keys)} FROM changed_keys)"
+            conds = [touched]
+            for cols in recalc:
+                if not cols:
+                    continue
+                miss = [c for c in cols if c not in {n.upper() for n in columns}]
+                if miss:
+                    self.fail("CTE_CONTRACT", f"RECALCULATE_BY {', '.join(miss)} is not a target attribute of {m.name}")
+                    continue
+                names = [qcol(spelling_of(order, c)) for c in cols]
+                conds.append(f"{tup(names)} IN (SELECT {', '.join(names)} FROM {prev} WHERE {touched})")
+            where = " WHERE " + " OR ".join(conds)
+        out = out[:src_count] + extra + out[src_count:]
+        return "WITH " + ",\n".join(out) + "\nSELECT " + ", ".join(qcol(n) for n in columns) + f" FROM {prev}{where}"
 
     def _resolve_key(self, multi, keymap, types, rows_by, deferred, order):
         m = self.m
@@ -1313,6 +1578,8 @@ class Compiler:
             f |= {"COMPOSITE_PK", "DERIVED_KEY"}
         if cte_files:
             f.add("CTE")
+        if any(o.filter for o in objs):
+            f.add("FILTER")
         if any(r["target_mapping_type"].upper() == "TRANSFORM" for r in m.mappings):
             f.add("CONDITIONAL")
         if any(b.role == "BRIDGE" for b in m.branches):
@@ -1334,15 +1601,25 @@ def spelling_of(order, upper_name):
     return next((n for n in order if n.upper() == upper_name), upper_name)
 
 
-def render(template, src_loc, tgt_loc):
-    """Substitute location tokens: src_loc / tgt_loc are (database, schema)."""
-    s = ".".join(ident(x) for x in src_loc)
-    t = ".".join(ident(x) for x in tgt_loc)
-    return template.replace(LOC_SRC, s).replace(LOC_TGT, t)
+def render(template, src_loc):
+    """Substitute the raw-source location token; src_loc is (database, schema).  Target locations are already written in the template."""
+    s = ".".join(src_ident(x, False) for x in src_loc)
+    return template.replace(LOC_SRC, s)
 
 
 def config_locations(cfg):
-    return (cfg["SOURCE_DATABASE"], cfg["SOURCE_SCHEMA"]), (cfg["TARGET_DATABASE"], cfg["TARGET_SCHEMA"])
+    quote = cfg["QUOTE_SOURCE_COLUMNS"].upper() == "TRUE"
+    src = tuple(Quoted(src_ident(x, quote)) if quote else x for x in (cfg["SOURCE_DATABASE"], cfg["SOURCE_SCHEMA"]))
+    return src
+
+
+def target_locations(targets):
+    """{target: (database, schema)} for the enabled targets of the definition."""
+    return {t: target_location(rows) for t, rows in targets.items()}
+
+
+def distinct_locations(locs):
+    return sorted({(d, s) for d, s in locs.values()}, key=loc_key)
 
 
 # ------------------------------------------------------------------ resolution pipeline (config + definition + CTE -> compiled targets)
@@ -1352,7 +1629,7 @@ def collect_inputs(pkg):
     try:
         cfg_text, def_text = pkg.read_text("config/cdc_config.csv"), pkg.read_text("config/cdc_definition.csv")
     except Exception as e:                                    # noqa: BLE001
-        inputs["blockers"].append(blocker("INPUT_MISSING", f"cannot read configuration: {e}"))
+        inputs["blockers"].append(blocker("INPUT_MISSING", f"cannot read configuration ({pkg.describe()}): {e}"))
         return inputs
     try:
         cfg, b1 = load_config(cfg_text)
@@ -1405,6 +1682,8 @@ def compile_all(inputs, pkg, snapshot=None):
             if model.blockers:
                 entry["blockers"] += model.blockers
             continue
+        if model.settings["TARGET_LAG"].upper() == "DOWNSTREAM" and not hier["dependents"][t]:
+            model.block("DEF_SETTING", "TARGET_LAG DOWNSTREAM on a target that no other target reads would never refresh; give it a fixed lag")
         if model.blockers:
             entry["blockers"] = list(model.blockers)
             continue
@@ -1415,7 +1694,7 @@ def compile_all(inputs, pkg, snapshot=None):
             continue
         entry.update(status="PASS", result=res)
         status[t] = "PASS"
-        registry[t.upper()] = {"key": res["key"], "outputs": res["outputs"], "derived": res["key_resolution"]["derived"],
+        registry[t.upper()] = {"loc": loc_sql(model.loc), "key": res["key"], "outputs": res["outputs"], "derived": res["key_resolution"]["derived"],
                                "components": res["key_resolution"]["components_mapped"]}
     return out
 
@@ -1454,28 +1733,32 @@ def sql_type_of(row):
     return None
 
 
-def discover_metadata(db, cfg):
+def discover_metadata(db, cfg, locs):
     """Read source-column metadata and the existing objects of the target schema.  Read-only."""
     sdb, ssch = cfg["SOURCE_DATABASE"], cfg["SOURCE_SCHEMA"]
-    tdb, tsch = cfg["TARGET_DATABASE"], cfg["TARGET_SCHEMA"]
     rows, qid1 = db.execute(
         "SELECT TABLE_NAME, COLUMN_NAME, DATA_TYPE, CHARACTER_MAXIMUM_LENGTH, NUMERIC_PRECISION, NUMERIC_SCALE, IS_NULLABLE "
-        f"FROM {ident(sdb)}.INFORMATION_SCHEMA.COLUMNS WHERE TABLE_SCHEMA = {literal(ssch)} ORDER BY TABLE_NAME, ORDINAL_POSITION")
+        f"FROM {src_ident(sdb, cfg['QUOTE_SOURCE_COLUMNS'].upper() == 'TRUE')}.INFORMATION_SCHEMA.COLUMNS WHERE TABLE_SCHEMA = {literal(ssch)} ORDER BY TABLE_NAME, ORDINAL_POSITION")
     tables = {}
     for r in rows:
         tables.setdefault(r["TABLE_NAME"].upper(), {})[r["COLUMN_NAME"]] = {
             "data_type": r["DATA_TYPE"], "sql_type": sql_type_of(r), "nullable": r.get("IS_NULLABLE"),
             "length": r.get("CHARACTER_MAXIMUM_LENGTH"), "precision": r.get("NUMERIC_PRECISION"), "scale": r.get("NUMERIC_SCALE")}
-    objs, qid2 = db.execute(f"SELECT TABLE_NAME, IS_DYNAMIC FROM {ident(tdb)}.INFORMATION_SCHEMA.TABLES WHERE TABLE_SCHEMA = {literal(tsch)}")
-    existing = {r["TABLE_NAME"].upper(): {"dynamic": str(r.get("IS_DYNAMIC", "")).upper() == "YES", "columns": {}} for r in objs}
-    tcols, qid3 = db.execute(
-        "SELECT TABLE_NAME, COLUMN_NAME, DATA_TYPE, CHARACTER_MAXIMUM_LENGTH, NUMERIC_PRECISION, NUMERIC_SCALE "
-        f"FROM {ident(tdb)}.INFORMATION_SCHEMA.COLUMNS WHERE TABLE_SCHEMA = {literal(tsch)} ORDER BY TABLE_NAME, ORDINAL_POSITION")
-    for r in tcols:                                            # columns of the objects already deployed (downstream compatibility, reuse checks)
-        if r["TABLE_NAME"].upper() in existing:
-            existing[r["TABLE_NAME"].upper()]["columns"][r["COLUMN_NAME"].upper()] = sql_type_of(r)
-    snap = {"source": f"{sdb}.{ssch}", "target": f"{tdb}.{tsch}", "tables": tables, "existing_target_objects": existing,
-            "query_ids": [qid1, qid2, qid3]}
+    existing, qids = {}, [qid1]
+    for tdb, tsch in distinct_locations(locs):                 # every schema a target is created in
+        mine = {t.upper() for t, loc in locs.items() if loc == (tdb, tsch)}
+        objs, q2 = db.execute(f"SELECT TABLE_NAME, IS_DYNAMIC FROM {ident(tdb)}.INFORMATION_SCHEMA.TABLES WHERE TABLE_SCHEMA = {literal(tsch)}")
+        here = {r["TABLE_NAME"].upper(): {"dynamic": str(r.get("IS_DYNAMIC", "")).upper() == "YES", "columns": {}} for r in objs if r["TABLE_NAME"].upper() in mine}
+        tcols, q3 = db.execute(
+            "SELECT TABLE_NAME, COLUMN_NAME, DATA_TYPE, CHARACTER_MAXIMUM_LENGTH, NUMERIC_PRECISION, NUMERIC_SCALE "
+            f"FROM {ident(tdb)}.INFORMATION_SCHEMA.COLUMNS WHERE TABLE_SCHEMA = {literal(tsch)} ORDER BY TABLE_NAME, ORDINAL_POSITION")
+        for r in tcols:                                        # columns of the objects already deployed (downstream compatibility, reuse checks)
+            if r["TABLE_NAME"].upper() in here:
+                here[r["TABLE_NAME"].upper()]["columns"][r["COLUMN_NAME"].upper()] = sql_type_of(r)
+        existing.update(here)
+        qids += [q2, q3]
+    snap = {"source": f"{sdb}.{ssch}", "target": ", ".join(loc_key(l).lower() for l in distinct_locations(locs)), "tables": tables,
+            "existing_target_objects": existing, "query_ids": qids}
     snap["digest"] = sha256_text(canonical_json({"tables": tables, "existing": sorted(existing)}))
     return snap
 
@@ -1525,14 +1808,14 @@ def delete_flag_contract(db, cfg, compiled, snapshot):
     flag = cfg["DELETED_FLAG"]
     key = flag if quote else flag.upper()
     col = qcol(flag) if quote else flag.upper()
-    src = ".".join(ident(x) for x in (cfg["SOURCE_DATABASE"], cfg["SOURCE_SCHEMA"]))
+    src = ".".join(src_ident(x, quote) for x in (cfg["SOURCE_DATABASE"], cfg["SOURCE_SCHEMA"]))
     tables = {}
     for base in sorted({b for e in compiled.values() if e["status"] == "PASS" for b in e["result"]["raw_requirements"]}):
         meta = ((snapshot or {}).get("tables", {}).get(base.upper()) or {}).get(key) or {}
         nullable = str(meta.get("nullable", "YES")).upper() != "NO"
         entry = {"nullable": nullable, "null_exists": None, "query_id": None}
         if nullable and db is not None:
-            rows, qid = db.execute(f"SELECT 1 AS FOUND FROM {src}.{ident(base)} WHERE {col} IS NULL LIMIT 1")
+            rows, qid = db.execute(f"SELECT 1 AS FOUND FROM {src}.{src_ident(base, quote)} WHERE {col} IS NULL LIMIT 1")
             entry.update(null_exists=bool(rows), query_id=qid)
         tables[base] = entry
     need = sorted(b for b, e in tables.items() if e["nullable"])
@@ -1685,7 +1968,8 @@ class SnowflakeLedger(Ledger):
 
 
 def env_name(cfg):
-    return f"{cfg['TARGET_DATABASE']}.{cfg['TARGET_SCHEMA']}".upper()
+    """The environment a run belongs to: the raw source schema this installation reads (targets may span several schemas)."""
+    return f"{cfg['SOURCE_DATABASE']}.{cfg['SOURCE_SCHEMA']}".replace('"', "").upper()
 
 
 class Governance:
@@ -1762,15 +2046,21 @@ class Ctx:
             self.executor = self.db.identity() if self.db else {"user": self.options.get("executor", "LOCAL"), "role": None, "account": None}
         return self.executor
 
-    def env_blockers(self, cfg):
-        """The procedure is bound to the environment pinned in its body: a configuration pointing elsewhere is refused."""
+    def env_blockers(self, cfg, locs):
+        """The procedure is bound to the environment pinned in its body: a configuration reading another source schema, or creating targets in a
+        schema that is not approved, is refused.  ``allowed_env``: {'source': 'DB.SCHEMA', 'targets': ['DB.SCHEMA', ...]} ('target': 'DB.SCHEMA' also accepted)."""
         if self.allowed_env is None:
             return []
+        norm = lambda x: str(x).replace('"', "").upper()
         out = []
-        for role, keys in (("source", ("SOURCE_DATABASE", "SOURCE_SCHEMA")), ("target", ("TARGET_DATABASE", "TARGET_SCHEMA"))):
-            got = f"{cfg[keys[0]]}.{cfg[keys[1]]}".replace('"', "").upper()
-            if got != str(self.allowed_env.get(role, "")).replace('"', "").upper():
-                out.append(blocker("CAPABILITY", f"this procedure is bound to the {role} environment {self.allowed_env.get(role)}; the configuration names {got}"))
+        got = f"{cfg['SOURCE_DATABASE']}.{cfg['SOURCE_SCHEMA']}"
+        if norm(got) != norm(self.allowed_env.get("source", "")):
+            out.append(blocker("CAPABILITY", f"this procedure is bound to the source environment {self.allowed_env.get('source')}; the configuration names {norm(got)}"))
+        allowed = self.allowed_env.get("targets")
+        allowed = {norm(x) for x in (allowed if isinstance(allowed, (list, tuple)) else [self.allowed_env.get("target", "")])}
+        for loc in distinct_locations(locs):
+            if loc_key(loc) not in allowed:
+                out.append(blocker("CAPABILITY", f"this procedure is not approved to create targets in {loc_key(loc)}; approved target schemas: {', '.join(sorted(allowed))}"))
         return out
 
     def live_gate(self):
@@ -1824,7 +2114,7 @@ def overall(statuses):
 def compile_check(db, compiled, snapshot, cfg, order, unstable=()):
     """EXPLAIN each generated query where every object it reads exists and will not be (re)created by the same deployment; otherwise DEFERRED
     (never recorded as a pass).  ``unstable``: upper-case names of targets whose deployed definition differs from the one being built."""
-    src, tgt = config_locations(cfg)
+    src = config_locations(cfg)
     existing = (snapshot or {}).get("existing_target_objects", {})
     res = {}
     for t in order:
@@ -1842,7 +2132,7 @@ def compile_check(db, compiled, snapshot, cfg, order, unstable=()):
                       else "upstream dynamic table(s) will be created or replaced by DEPLOY: " + ", ".join(pending)}
             continue
         try:
-            _, qid = db.execute("EXPLAIN USING TEXT " + render(e["result"]["query_template"], src, tgt))
+            _, qid = db.execute("EXPLAIN USING TEXT " + render(e["result"]["query_template"], src))
             res[t] = {"status": "PASS", "query_id": qid}
         except Exception as ex:                                # noqa: BLE001 - preserve the complete error text
             res[t] = {"status": "FAIL", "error": str(ex)}
@@ -1949,14 +2239,14 @@ def action_build(ctx, target):
     # 1-3: load configuration, validate it, digest the inputs
     inputs = collect_inputs(ctx.pkg)
     if not inputs["blockers"]:
-        eb = ctx.env_blockers(inputs["cfg"])
+        eb = ctx.env_blockers(inputs["cfg"], target_locations(inputs["targets"]))
         if eb:
             return make_response(ctx, "BUILD", target or "ALL", "BLOCKED", blockers=eb, next_action="FIX_ENVIRONMENT")
     # 4: discover Snowflake metadata (read-only)
     snapshot, meta_note = None, "UNVERIFIED: no Snowflake session; source attributes are listed as unresolved"
     if ctx.db is not None and not inputs["blockers"]:
         try:
-            snapshot = discover_metadata(ctx.db, inputs["cfg"])
+            snapshot = discover_metadata(ctx.db, inputs["cfg"], target_locations(inputs["targets"]))
             meta_note = "discovered from Snowflake INFORMATION_SCHEMA"
         except Exception as ex:                                # noqa: BLE001
             inputs["blockers"].append(blocker("METADATA", f"metadata discovery failed: {ex}"))
@@ -1994,8 +2284,8 @@ def action_build(ctx, target):
         except Exception as ex:                                # noqa: BLE001
             dq = {"status": "UNVERIFIED", "tables": {}, "note": f"probe failed: {ex}"}
     # SQL of every compiled target (the digests drive change detection and the SQL text of the scope is what is written)
-    src, tgt = config_locations(cfg)
-    all_sql = {t: render(e["result"]["template"], src, tgt) for t, e in out["targets"].items() if e["status"] == "PASS"}
+    src = config_locations(cfg)
+    all_sql = {t: render(e["result"]["template"], src) for t, e in out["targets"].items() if e["status"] == "PASS"}
     all_digests = {t: digest_of_sql(s) for t, s in all_sql.items()}
     # 13: change detection against the recorded deployments
     previous = ctx.gov.deployments(env_name(cfg))
@@ -2123,7 +2413,8 @@ def refresh_assessment(configured, actual):
     return "ACCEPTED" if actual == configured else "MISMATCH"
 
 
-def show_dynamic_table(db, db_name, schema, name):
+def show_dynamic_table(db, loc, name):
+    db_name, schema = loc
     rows, qid = db.execute(f"SHOW DYNAMIC TABLES LIKE {literal(name.upper())} IN SCHEMA {ident(db_name)}.{ident(schema)}")
     r = rows[0] if rows else {}
     return {"refresh_mode": r.get("REFRESH_MODE"), "refresh_mode_reason": r.get("REFRESH_MODE_REASON"),
@@ -2135,7 +2426,7 @@ def is_suspended(info):
     return str(info.get("scheduling_state") or "").upper().startswith("SUSPENDED")
 
 
-def reuse_problem(ctx, cfg, name, res, digest, snap, previous):
+def reuse_problem(ctx, cfg, name, res, digest, snap, previous, loc):
     """Why the existing upstream dynamic table ``name`` cannot be reused, or None when it is verified: deployed from exactly this SQL, defined with the
     expected columns, scheduling and refreshing as when it was deployed."""
     prev = previous.get(name)
@@ -2153,7 +2444,7 @@ def reuse_problem(ctx, cfg, name, res, digest, snap, previous):
     for c, t in want.items():
         if t and cols.get(c) and canon_type(t) != canon_type(cols[c]):
             return f"column {c} is {cols[c]}, the definition declares {t}"
-    info = show_dynamic_table(ctx.db, cfg["TARGET_DATABASE"], cfg["TARGET_SCHEMA"], name)
+    info = show_dynamic_table(ctx.db, loc, name)
     if not info["exists"]:
         return "it does not exist"
     if is_suspended(info):
@@ -2163,16 +2454,18 @@ def reuse_problem(ctx, cfg, name, res, digest, snap, previous):
     return None
 
 
-def check_environment(ctx, cfg):
-    """Step 19: connectivity, executing role and the configured target schema.  Privileges themselves are enforced by Snowflake RBAC when each
+def check_environment(ctx, cfg, locs):
+    """Step 19: connectivity, executing role and every configured target schema.  Privileges themselves are enforced by Snowflake RBAC when each
     statement runs; a refused statement is reported with its original error."""
     ident_ = ctx.who()
     if str(ident_.get("role") or "").upper() in FORBIDDEN_ROLES:
         return [blocker("CAPABILITY", f"DEPLOY must not run as {ident_.get('role')}")]
-    rows, _ = ctx.db.execute(f"SELECT COUNT(*) AS N FROM {ident(cfg['TARGET_DATABASE'])}.INFORMATION_SCHEMA.SCHEMATA WHERE SCHEMA_NAME = {literal(cfg['TARGET_SCHEMA'])}")
-    if not rows or not rows[0]["N"]:
-        return [blocker("ENVIRONMENT", f"target schema {cfg['TARGET_DATABASE']}.{cfg['TARGET_SCHEMA']} does not exist or is not visible to {ident_.get('role')}")]
-    return []
+    out = []
+    for tdb, tsch in distinct_locations(locs):
+        rows, _ = ctx.db.execute(f"SELECT COUNT(*) AS N FROM {ident(tdb)}.INFORMATION_SCHEMA.SCHEMATA WHERE SCHEMA_NAME = {literal(tsch)}")
+        if not rows or not rows[0]["N"]:
+            out.append(blocker("ENVIRONMENT", f"target schema {tdb}.{tsch} does not exist or is not visible to {ident_.get('role')}"))
+    return out
 
 
 # ------------------------------------------------------------------ DEPLOY
@@ -2184,12 +2477,13 @@ def action_deploy(ctx, target):
         return make_response(ctx, "DEPLOY", req, "BLOCKED", build_id=build_id, blockers=problems, next_action="BUILD")
     inputs = collect_inputs(ctx.pkg)
     cfg = inputs["cfg"]
+    locs = target_locations(inputs["targets"])
     ctx.state["_env"] = env_name(cfg)
 
     def blocked(name, blockers, gate="BLOCKED", details=None):
         return make_response(ctx, "DEPLOY", name, "BLOCKED", build_id=build_id, cfg_digest=manifest["configuration_digest"], sql_digest=manifest["sql_digest"],
                              blockers=blockers, gate=gate, next_action="RESOLVE_BLOCKERS", details=details)
-    blockers = ctx.env_blockers(cfg) + ctx.live_gate()
+    blockers = ctx.env_blockers(cfg, locs) + ctx.live_gate()
     if not blockers:
         blockers += build_record(ctx, manifest)
     if ctx.db is None:
@@ -2198,9 +2492,9 @@ def action_deploy(ctx, target):
         return blocked(req, blockers)
     # 19: environment
     try:
-        blockers += check_environment(ctx, cfg)
+        blockers += check_environment(ctx, cfg, locs)
         # 20: rediscover source metadata
-        snap = discover_metadata(ctx.db, cfg)
+        snap = discover_metadata(ctx.db, cfg, locs)
     except Exception as ex:                                    # noqa: BLE001
         return blocked(req, [blocker("METADATA", f"environment or metadata discovery failed: {ex}")])
     comp = compile_all(inputs, ctx.pkg, snap)
@@ -2216,7 +2510,7 @@ def action_deploy(ctx, target):
     drift = [f"{t}: {p}" for t, v in ver.items() for p in v["problems"]]
     blockers += [blocker("METADATA", d) for d in drift]
     # 21: the SQL to execute is the artifact of the BUILD; the configuration must still regenerate exactly that SQL
-    src, tgt = config_locations(cfg)
+    src = config_locations(cfg)
     sqls = {}
     for t in scope:
         if t in missing:
@@ -2229,7 +2523,7 @@ def action_deploy(ctx, target):
             continue
         if digest_of_sql(text) != manifest["sql_digests"][t]:
             blockers.append(blocker("EVIDENCE", f"{t}: artifact SQL does not match the build manifest", t))
-        elif not e or e["status"] != "PASS" or digest_of_sql(render(e["result"]["template"], src, tgt)) != manifest["sql_digests"][t]:
+        elif not e or e["status"] != "PASS" or digest_of_sql(render(e["result"]["template"], src)) != manifest["sql_digests"][t]:
             blockers.append(blocker("EVIDENCE", f"{t}: the SQL regenerated from the current configuration and metadata differs from the build; run BUILD again", t))
         sqls[t] = text
     if blockers:
@@ -2248,7 +2542,7 @@ def action_deploy(ctx, target):
         elif (previous.get(t) or {}).get("sql_digest") and previous[t]["sql_digest"] != manifest["sql_digests"][t]:
             decisions[t] = {"action": "REPLACE", "reason": "required upstream dependency changed"}
         else:
-            why = reuse_problem(ctx, cfg, t, comp["targets"][t]["result"], manifest["sql_digests"][t], snap, previous)
+            why = reuse_problem(ctx, cfg, t, comp["targets"][t]["result"], manifest["sql_digests"][t], snap, previous, locs[t])
             if why:
                 blockers.append(blocker("EVIDENCE", f"existing upstream {t} cannot be reused: {why}", t))
             else:
@@ -2258,7 +2552,7 @@ def action_deploy(ctx, target):
     issues = downstream_compat(deploy_set, scope, hier, comp["targets"], snap) if name != "ALL" else []
     blockers += [blocker("DOWNSTREAM_INCOMPATIBLE", f"{i['kind']}: {i['detail']}; BUILD ALL / DEPLOY ALL (or select a downstream target) to change them together", i["upstream"]) for i in issues]
     impacted = sorted({d for t in deploy_set for d in hier["downstream_impact"].get(t, [])} - set(deploy_set))
-    before = {d: is_suspended(show_dynamic_table(ctx.db, cfg["TARGET_DATABASE"], cfg["TARGET_SCHEMA"], d)) for d in impacted if d.upper() in existing}
+    before = {d: is_suspended(show_dynamic_table(ctx.db, locs[d], d)) for d in impacted if d.upper() in existing}
     # 25: deployment gate
     gate_items = [
         {"requirement": "BUILD status", "status": "PASS", "detail": f"{build_id} is PASS and recorded in CDC_RUN_HISTORY"},
@@ -2269,7 +2563,7 @@ def action_deploy(ctx, target):
          "detail": ", ".join(f"{t}:{d['action']}" for t, d in decisions.items())},
         {"requirement": "Downstream compatibility", "status": "PASS" if not issues else "BLOCKED", "detail": "; ".join(i["detail"] for i in issues) or "no known incompatible change outside the scope"},
         {"requirement": "Environment and permissions", "status": "PASS" if not any(b["code"] == "ENVIRONMENT" for b in blockers) else "BLOCKED",
-         "detail": f"{env_name(cfg)}; privileges are enforced by Snowflake RBAC per statement"}]
+         "detail": f"{env_name(cfg)} -> {', '.join(loc_key(l) for l in distinct_locations(locs))}; privileges are enforced by Snowflake RBAC per statement"}]
     gate = {"status": "PASS" if not blockers else "BLOCKED", "items": gate_items}
     run_path = f"{build_id}/deploy/{ctx.run_id}/deploy_report.json"
     ctx.artifacts.append(run_path)
@@ -2287,17 +2581,17 @@ def action_deploy(ctx, target):
         entry = {"action": decisions[t]["action"], "reason": decisions[t]["reason"], "sql_digest": digest_of_sql(sqls[t])}
         try:
             if decisions[t]["action"] == "REPLACE":            # recovery reference for manual rollback; if it cannot be captured the object is not replaced
-                rows, _ = ctx.db.execute(f"SELECT GET_DDL('DYNAMIC_TABLE', {literal(ident(cfg['TARGET_DATABASE']) + '.' + ident(cfg['TARGET_SCHEMA']) + '.' + ident(t))}) AS DDL")
+                rows, _ = ctx.db.execute(f"SELECT GET_DDL('DYNAMIC_TABLE', {literal(loc_sql(locs[t]) + '.' + ident(t))}) AS DDL")
                 entry["previous_ddl"] = next(iter(rows[0].values())) if rows else None
             _, entry["query_id"] = ctx.db.execute(sqls[t])
-            info_t = show_dynamic_table(ctx.db, cfg["TARGET_DATABASE"], cfg["TARGET_SCHEMA"], t)
+            info_t = show_dynamic_table(ctx.db, locs[t], t)
             entry.update(refresh_mode=info_t["refresh_mode"], scheduling_state=info_t["scheduling_state"], data_timestamp=info_t["data_timestamp"],
-                         refresh_mode_assessment=refresh_assessment(cfg["REFRESH_MODE"], info_t["refresh_mode"]))
+                         refresh_mode_assessment=refresh_assessment(comp["targets"][t]["result"]["settings"]["REFRESH_MODE"], info_t["refresh_mode"]))
             if not info_t["exists"]:
                 entry["health"] = "MISSING"
             elif is_suspended(info_t):
                 entry["health"] = "SUSPENDED"
-            elif cfg["INITIALIZE"].upper() == "ON_CREATE" and not info_t["data_timestamp"]:
+            elif comp["targets"][t]["result"]["settings"]["INITIALIZE"].upper() == "ON_CREATE" and not info_t["data_timestamp"]:
                 entry["health"] = "NOT_INITIALIZED"
             elif entry["refresh_mode_assessment"] in ("MISMATCH", "UNKNOWN"):
                 entry["health"] = "REFRESH_MODE_" + entry["refresh_mode_assessment"]
@@ -2312,7 +2606,7 @@ def action_deploy(ctx, target):
     unhealthy = [t for t in deployed if evidence[t]["health"] != "ACTIVE"]
     downstream_health = {}
     for d, was in before.items():
-        now = show_dynamic_table(ctx.db, cfg["TARGET_DATABASE"], cfg["TARGET_SCHEMA"], d)
+        now = show_dynamic_table(ctx.db, locs[d], d)
         downstream_health[d] = {"suspended_before": was, "scheduling_state": now["scheduling_state"], "exists": now["exists"]}
     broken = [d for d, h in downstream_health.items() if not h["exists"] or (is_suspended({"scheduling_state": h["scheduling_state"]}) and not h["suspended_before"])]
     # 30-31: report and record
@@ -2365,7 +2659,8 @@ def execute(action, target="ALL", *, package=None, root=None, store=None, db=Non
 
 
 def run_cdc_engine(session, action, target="ALL", build_id=None, stage_path=None, framework_schema=None, protected=False, engine_sha256=None, allowed_env=None):
-    """Stored-procedure handler (RUN_CDC_ENGINE).  Reads the package from an internal stage, writes artifacts to the same stage and the authoritative
+    """Stored-procedure handler (RUN_CDC_ENGINE).  Reads the configuration from the CDC_CONFIG / CDC_DEFINITION tables of ``framework_schema`` and
+    custom CTE files from an internal stage, writes artifacts to the same stage and the authoritative
     run records to CDC_RUN_HISTORY in ``framework_schema``.
 
     ``protected``, ``engine_sha256`` and ``allowed_env`` (the source/target environment this installation is approved for) are passed only by the
@@ -2377,7 +2672,8 @@ def run_cdc_engine(session, action, target="ALL", build_id=None, stage_path=None
                 "blockers": [blocker("CAPABILITY", "protected mode requires the framework schema, the engine digest pinned in the installed procedure and its approved environment")]}
     db = SnowparkDb(session)
     ledger = SnowflakeLedger(db, framework_schema) if (framework_schema and protected) else None
-    return execute(action, target or "ALL", package=StagePackage(session, stage_path), store=StageStore(session, stage_path + "/generated"), db=db,
+    package = TablePackage(session, stage_path, framework_schema) if framework_schema else StagePackage(session, stage_path)
+    return execute(action, target or "ALL", package=package, store=StageStore(session, stage_path + "/generated"), db=db,
                    options={"build_id": build_id} if build_id else {}, ledger=ledger, protected=protected, allowed_env=allowed_env)
 
 
