@@ -1,4 +1,0 @@
-country_id,country_name,country_code,_SNOWFLAKE_INSERTED_AT,_SNOWFLAKE_UPDATED_AT,_SNOWFLAKE_DELETED
-1,United States,us,2026-01-01 08:00:00,2026-01-01 08:00:00,false
-2,Canada,ca,2026-01-01 08:00:00,2026-01-01 08:00:00,false
-3,United Kingdom,gb,2026-01-01 08:00:00,2026-01-01 08:00:00,false
